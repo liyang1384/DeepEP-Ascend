@@ -359,6 +359,11 @@ std::string launch_ep32_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream,
         std::to_string(s.h) + "/" + std::to_string(s.intermediate) + "/" + std::to_string(s.shared) +
         (s.fp8 ? " fp8 " : " bf16 ") + std::to_string(block_dim) + "/" + std::to_string(ub_bytes) + "\n";
     const auto [native, bs96, direct] = s.plan;
+    if (s.liquid) {
+        if (native || tiled || small_batch || s.fp8 || ub_bytes < 196U * 1024U)
+            throw std::invalid_argument("Invalid EP32 LiquidGEMM launch");
+        spec += "#define DEEPEP_EP32_LIQUID 1\n";
+    }
     if (tiled) {
         spec += "#define DEEPEP_EP32_N256 1\n#define DEEPEP_EP32_UP_K " + std::to_string(s.h) +
                 "U\n#define DEEPEP_EP32_DOWN_K " + std::to_string(s.intermediate) + "U\n";
@@ -366,7 +371,7 @@ std::string launch_ep32_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream,
         if (!direct) spec += "#define DEEPEP_EP32_FLEX 2\n";
     }
     if (native) {
-        std::string name = bs96 ? "mega_moe_ep32_fp8_bs96" : "mega_moe_ep32_fp8_main";
+        std::string name = bs96 ? "mega_moe_ep32_fp8_bs" + std::to_string(s.batch) : "mega_moe_ep32_fp8_main";
         std::string prefix = "#define DEEPEP_EP32_NATIVE 1\n#define DEEPEP_EP32_NATIVE_H " + std::to_string(s.h) +
             "U\n#define DEEPEP_EP32_NATIVE_I " + std::to_string(s.intermediate) +
             "U\n#define DEEPEP_EP32_NATIVE_E " + std::to_string(s.experts) +
@@ -376,6 +381,7 @@ std::string launch_ep32_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream,
             name = "mega_moe_ep32_bf16_mx";
             prefix += "#define DEEPEP_EP32_BF16_INPUT 1\n";
         }
+        if (direct) prefix += "#define DEEPEP_EP32_DIRECT_BATCH " + std::to_string(s.batch) + "U\n";
         if (bs96) prefix += "#define DEEPEP_EP32_BS96 1\n";
         if (tiled) {
             name += direct ? "_n256_direct" : "_n256";
@@ -410,10 +416,11 @@ std::string launch_ep32_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream,
         LaunchMte(kernel, block_dim, ub_bytes, stream, args, tiling);
         return name;
     }
-    const std::string name = tiled ? "mega_moe_ep32_n256" : "mega_moe_ep32";
+    if (s.packTail) spec += "#define DEEPEP_EP32_PACKTAIL 1\n";
+    const std::string name = s.packTail ? "mega_moe_ep32_packtail" : s.liquid ? "mega_moe_ep32_liquid" : tiled ? "mega_moe_ep32_n256" : "mega_moe_ep32";
     if (cumulative) spec += "#define DEEPEP_EP32_ACCUMULATE 1\n";
-    auto source = MteSource(true, small_batch, false);
-    if (tiled) {
+    auto source = MteSource(true, small_batch || s.packTail, false);
+    if (tiled || s.packTail) {
         for (size_t i = 0; (i = source.find("mega_moe_jit", i)) != std::string::npos; i += name.size())
             source.replace(i, sizeof("mega_moe_jit") - 1, name);
     }

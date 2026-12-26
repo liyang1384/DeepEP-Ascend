@@ -295,6 +295,15 @@ def test_ep32_requires_matching_extension_before_allocation(backend, monkeypatch
     assert not backend.events
 
 
+@pytest.mark.parametrize("capacity", [513, 1024])
+def test_ep32_rejects_oversized_capacity_before_allocation(backend, monkeypatch, capacity):
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "ep32")
+    backend.events.clear()
+    with pytest.raises(ValueError, match="num_max_tokens_per_rank"):
+        api.SymmBuffer(backend.group_type(32), 352, capacity, 8, 4096, 1536)
+    assert not backend.events
+
+
 def test_ep32_rejects_different_peer_protocol_before_shmem(backend, monkeypatch):
     monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "ep32")
     ext, core = backend.ext, api.require_native("MegaMoE")
@@ -743,7 +752,10 @@ def test_megamoe_product_selection(monkeypatch, board, expected):
     (0x44, 32, 1, 16, ["a"] * 16 + ["b"] * 16, "ep32"),
     (0x44, 32, 256, 16, ["a", "b"] * 16, "urma"),
     (0x44, 32, 256, 0, ["a"] * 32, "urma"),
-    (0x44, 32, 257, 16, [], "urma"), (0x44, 16, 96, 16, [], "urma"),
+    (0x44, 32, 257, 16, ["a"] * 16 + ["b"] * 16, "ep32"),
+    (0x44, 32, 448, 16, ["a"] * 16 + ["b"] * 16, "ep32"),
+    (0x44, 32, 512, 0, ["a"] * 16 + ["b"] * 16, "ep32"),
+    (0x44, 32, 513, 16, [], "urma"), (0x44, 16, 96, 16, [], "urma"),
     (0x44, 8, 96, 8, [], "urma"), (0x44, 4, 96, 4, [], "urma"),
     (7, 32, 96, 16, [], "mte"),
 ])
@@ -986,3 +998,18 @@ def test_urma_clos_env_validation_and_consensus(backend, monkeypatch):
             urma_buffer(backend, monkeypatch)
     finally:
         backend.dist.all_gather_object = orig_gather
+
+
+@pytest.mark.parametrize("backend_name,cap,h,i,shared", [
+    ("ep32", 256, 4096, 1536, 1),
+    ("ep32", 448, 3584, 1536, 1),
+    ("ep32", 512, 4096, 1280, 1),
+    ("ep32", 448, 4096, 1536, 2),
+    ("mte", 448, 4096, 1536, 1),
+])
+def test_liquid_rejects_incompatible_buffer_before_allocating(backend, monkeypatch, backend_name, cap, h, i, shared):
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", backend_name)
+    backend.events.clear()
+    with pytest.raises(ValueError, match="LiquidGEMM requires EP32"):
+        api.SymmBuffer(backend.group_type(32), 352, cap, 8, h, i, shared, mma_type="int8xint4", ranks_per_node=16)
+    assert not backend.events

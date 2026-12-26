@@ -79,6 +79,7 @@ public:
         if (!direct || !independent_) Drain(!direct);
     }
 #endif
+    __aicore__ inline bool HasPending() const { return inFlight_ != 0U; }
     __aicore__ inline void Drain(bool gmActivation = false)
     {
         if (!inFlight_) return;

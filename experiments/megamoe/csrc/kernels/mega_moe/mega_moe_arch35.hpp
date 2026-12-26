@@ -403,6 +403,14 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::Init(
     sharedPolicy_ = SelectSharedExpertPolicy(ENABLE_A8W4, sharedExpertNum_, tilingData->bs);
 #endif
     decodeInputReady_ = UseDecodeInputReady(ENABLE_A8W4, tilingData->bs);
+#ifdef DEEPEP_MEGAMOE_ROCE
+    // Off-host ranks have no local MTE window. Even with prefill GMM tiles,
+    // publish via the gateway and use its two local epoch advances.
+    if (UseHierarchicalRoce(tilingData)) {
+        sharedPolicy_.routeAiv1Only = false;
+        decodeInputReady_ = true;
+    }
+#endif
     mGroupsPerWave_ = tilingData->mGroupsPerWave;
     gmm2PingPongIdx_ = 0;
     mc2Context_ = reinterpret_cast<__gm__ Mc2MoeContext*>(context);
@@ -582,7 +590,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::DispatchBuffInit()
 #ifdef DEEPEP_EP32_NATIVE
     // No retained MTE3 source may alias the reload, either receive slot or routed FIX.
     const uint32_t base = (metaInfoTensorAddr + metaInfoTensorSize + 511U) & ~511U;
-    const uint32_t end = base + 512U + FORWARD_SLOTS * NATIVE_ROW;
+    const uint32_t end = base + FORWARD_HEAD + FORWARD_SLOTS * NATIVE_ROW;
     if (end <= ROUTED_UB_BASE && end <= params_.tilingData->roceScratchUbOffset) forwardBase_ = base;
 #endif
 }
@@ -1314,7 +1322,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
             InitRailIdsScratch();
             LoadLaneIds(params_, sendMaskScratch_, lane);
             asc_vf_call<ClassifyLaneVF>(reinterpret_cast<__ubuf__ uint32_t*>(sendMaskScratch_.topkIdsTensor.GetPhyAddr()),
-                                        (1U - rankId_ / 16U) * 208U);
+                                        (1U - rankId_ / 16U) * Direct96::Active::hostExperts);
             if (lane == rankId_ % 16U) PostHierarchicalDispatch(commonConfig_, params_, sendMaskConfig_);
         }
 #endif
@@ -1742,9 +1750,15 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
             // Routed and shared producers have released their local L1/UB resources.
             // Finish this QP's reductions before export, including on BF16 AIV1 owners.
             PipeBarrier<PIPE_ALL>();
+#if defined(DEEPEP_MEGAMOE_TIMER) && defined(DEEPEP_EP32_PACKTAIL)
+            const auto drainStart = timer_.IssueStart();
+#endif
             DrainHierarchicalReducedCombine(commonConfig_, params_, hierarchicalCombine_,
                                             HierarchicalCombineLane(params_.tilingData, aivJob_.jobIndex),
                                             HierarchicalRoceScratch(params_));
+#if defined(DEEPEP_MEGAMOE_TIMER) && defined(DEEPEP_EP32_PACKTAIL)
+            timer_.RecordIssue(AscendTimer::AIV_GATEWAY_DRAIN, drainStart);
+#endif
 #ifdef DEEPEP_EP32_DIRECT96
             // Idempotent fallback for owners that did not close in the priority loop.
             FinishReaderRelease();
@@ -1837,9 +1851,15 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
             // The existing output barrier has released every consumer. Retire
             // outgoing sources while the other AIVs unpermute disjoint output
             // rows; kernel completion still waits for both groups of work.
+#if defined(DEEPEP_MEGAMOE_TIMER) && defined(DEEPEP_EP32_PACKTAIL)
+            const auto cqStart = timer_.IssueStart();
+#endif
             RoceFinishOutstanding(HierarchicalGateway(rankId_), HierarchicalRoceScratch(params_),
                                   HierarchicalCombineLane(params_.tilingData, aivJob_.jobIndex) + 1U);
 
+#if defined(DEEPEP_MEGAMOE_TIMER) && defined(DEEPEP_EP32_PACKTAIL)
+            timer_.RecordIssue(AscendTimer::AIV_RETURN_CQ, cqStart);
+#endif
         }
         else
 #endif

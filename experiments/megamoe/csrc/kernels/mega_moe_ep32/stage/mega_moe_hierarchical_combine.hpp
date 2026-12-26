@@ -14,9 +14,9 @@ namespace MegaMoeImpl {
 // only this private pending mask changes as rows are submitted to the NIC.
 struct HierarchicalCombineProgress {
 #ifdef DEEPEP_EP32_DIRECT96
-    static constexpr uint32_t capacity = 4;
+    static constexpr uint32_t capacity = Direct96::Active::returnSlots;
 #elif defined(DEEPEP_EP32_NATIVE)
-    static constexpr uint32_t capacity = (HIERARCHICAL_MAX_TOKENS + 27U) / 28U;
+    static constexpr uint32_t capacity = (HIERARCHICAL_NATIVE_MAX_TOKENS + 27U) / 28U;
 #else
     static constexpr uint32_t capacity = HIERARCHICAL_MAX_TOKENS;
 #endif
@@ -27,7 +27,7 @@ struct HierarchicalCombineProgress {
 #ifdef DEEPEP_EP32_NATIVE
     uint32_t missed = 0U;
 #ifdef DEEPEP_EP32_DIRECT96
-    uint32_t sourceSlots[4]{};
+    uint32_t sourceSlots[capacity]{};
     bool sourcesReady = false;
     bool needsProgress = true;  // Direct96 stops idle polling after its first complete batch.
 #else

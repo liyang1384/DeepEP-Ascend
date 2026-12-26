@@ -8,6 +8,59 @@
 #endif
 
 namespace MegaMoeImpl {
+#if defined(DEEPEP_EP32_PACKTAIL) && !defined(DEEPEP_EP32_FP32_RETURN)
+// One remote partial per original token, with a 32-byte trailer. Reuse the
+// retired row buffers so the maximum workspace and the QP epochs stay unchanged.
+constexpr AscendC::Reg::CastTrait return_round = {AscendC::Reg::RegLayout::UNKNOWN, AscendC::Reg::SatMode::SAT, AscendC::Reg::MaskMergeMode::ZEROING, AscendC::RoundMode::CAST_RINT};
+constexpr AscendC::Reg::CastTrait return_expand = {AscendC::Reg::RegLayout::UNKNOWN, AscendC::Reg::SatMode::NO_SAT, AscendC::Reg::MaskMergeMode::ZEROING, AscendC::RoundMode::CAST_RINT};
+constexpr unsigned RETURN_H = 4096, RETURN_BYTES = RETURN_H + 32;
+__simd_vf__ inline void EncodeReturnVF(__ubuf__ float* sum, __ubuf__ int8_t* codes)
+{
+    using namespace AscendC::Reg;
+    auto mask = CreateMask<float,MaskPattern::ALL>();
+    RegTensor<float> peak, value, scale, reciprocal, one;
+    Duplicate(peak, 1.0e-30f);
+    for (uint16_t i = 0; i < RETURN_H/64; ++i) {
+        LoadAlign(value, sum + i*64);
+        Abs(value, value, mask);
+        Max(peak, peak, value, mask);
+    }
+    ReduceMax(peak, peak, mask);
+    Duplicate(peak, peak, mask);
+    Muls(scale, peak, 1.0f/127.0f, mask);
+    Duplicate(one, 1.0f);
+    Div(reciprocal, one, scale, mask);
+    uint32_t trailer = 8;
+    auto eight = UpdateMask<float>(trailer);
+    StoreAlign(reinterpret_cast<__ubuf__ float*>(codes + RETURN_H), scale, eight);
+    for (uint16_t i = 0; i < RETURN_H/64; ++i) {
+        RegTensor<int32_t> q;
+        LoadAlign(value, sum + i*64);
+        Mul(value, value, reciprocal, mask);
+        Maxs(value, value, -127.f, mask);
+        Mins(value, value, 127.f, mask);
+        Cast<int32_t,float,return_round>(q, value, mask);
+        StoreAlign<int8_t,StoreDist::DIST_PACK4_B32>(codes+i*64,reinterpret_cast<RegTensor<int8_t>&>(q),mask);
+    }
+}
+
+__simd_vf__ inline void DecodeReturnVF(__ubuf__ int8_t* codes, __ubuf__ float* output)
+{
+    using namespace AscendC::Reg;
+    auto mask = CreateMask<float,MaskPattern::ALL>();
+    RegTensor<float> scale, value;
+    LoadAlign<float,LoadDist::DIST_BRC_B32>(scale,reinterpret_cast<__ubuf__ float*>(codes+RETURN_H));
+    for (uint16_t i=0; i<RETURN_H/64; ++i) {
+        RegTensor<int32_t> q;
+        LoadAlign<int8_t,LoadDist::DIST_UNPACK4_B8>(reinterpret_cast<RegTensor<int8_t>&>(q),codes+i*64);
+        ShiftLefts(q,q,static_cast<int16_t>(24),mask);
+        ShiftRights(q,q,static_cast<int16_t>(24),mask);
+        Cast<float,int32_t,return_expand>(value,q,mask);
+        Mul(value,value,scale,mask);
+        StoreAlign(output+i*64,value,mask);
+    }
+}
+#endif
 
 // Consume one ascending run without shifting by 32 for a full top-k mask.
 __aicore__ inline uint32_t TakeSlotRun(uint32_t& bits, uint32_t& start, uint32_t limit = 32U)
@@ -175,7 +228,37 @@ __simd_vf__ inline void GatewaySegmentVF(__ubuf__ bfloat16_t* input, __ubuf__ fl
     }
 }
 
-#ifdef DEEPEP_EP32_NATIVE
+// The DMA has removed packet tails and already applied the first selected slot.
+template <uint32_t Rows, uint32_t Stride, uint32_t Hidden>
+__simd_vf__ inline void DedicatedGatewaySumVF(__ubuf__ bfloat16_t* input, __ubuf__ float* weights,
+                                              __ubuf__ float* output)
+{
+    static_assert(Rows >= 2U && Rows <= 8U && Stride >= Hidden && Hidden % 64U == 0U);
+    using namespace AscendC::Reg;
+    auto active = CreateMask<float, MaskPattern::ALL>();
+    RegTensor<float> w0, w1, w2, w3, w4, w5, w6, w7;
+    AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w0, weights);
+    AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w1, weights + 1U);
+    if constexpr (Rows > 2U) AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w2, weights + 2U);
+    if constexpr (Rows > 3U) AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w3, weights + 3U);
+    if constexpr (Rows > 4U) AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w4, weights + 4U);
+    if constexpr (Rows > 5U) AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w5, weights + 5U);
+    if constexpr (Rows > 6U) AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w6, weights + 6U);
+    if constexpr (Rows > 7U) AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w7, weights + 7U);
+    for (uint32_t i = 0; i < Hidden; i += AscendC::GetVecLen() / sizeof(float)) {
+        RegTensor<float> sum;
+        AddOutputRow<true>(sum, input + i, w0, active);
+        AddOutputRow<false>(sum, input + Stride + i, w1, active);
+        if constexpr (Rows > 2U) AddOutputRow<false>(sum, input + 2U * Stride + i, w2, active);
+        if constexpr (Rows > 3U) AddOutputRow<false>(sum, input + 3U * Stride + i, w3, active);
+        if constexpr (Rows > 4U) AddOutputRow<false>(sum, input + 4U * Stride + i, w4, active);
+        if constexpr (Rows > 5U) AddOutputRow<false>(sum, input + 5U * Stride + i, w5, active);
+        if constexpr (Rows > 6U) AddOutputRow<false>(sum, input + 6U * Stride + i, w6, active);
+        if constexpr (Rows > 7U) AddOutputRow<false>(sum, input + 7U * Stride + i, w7, active);
+        StoreAlign(output + i, sum, active);
+    }
+}
+
 // Shared by gateway return and local unpermute. A scatter mask stays on the row-by-row path.
 __aicore__ inline uint32_t ConsecutiveSlots(uint32_t mask, uint32_t& start)
 {
@@ -185,6 +268,7 @@ __aicore__ inline uint32_t ConsecutiveSlots(uint32_t mask, uint32_t& start)
     return (run & (run + 1U)) ? 0U : __builtin_popcount(run);
 }
 
+#ifdef DEEPEP_EP32_NATIVE
 __simd_vf__ inline void SumConsecutiveVF(__ubuf__ bfloat16_t* input, __ubuf__ float* weights,
                                          __ubuf__ float* output, uint32_t rows, uint32_t stride)
 {
@@ -209,40 +293,13 @@ __simd_vf__ inline void SumConsecutiveVF(__ubuf__ bfloat16_t* input, __ubuf__ fl
 }
 #ifdef DEEPEP_EP32_DIRECT96
 
-// The DMA has removed packet tails and already applied the first selected slot.
-template <uint32_t Rows, uint32_t Stride>
-__simd_vf__ inline void DedicatedGatewaySumVF(__ubuf__ bfloat16_t* input, __ubuf__ float* weights,
-                                              __ubuf__ float* output)
-{
-    static_assert(Rows >= 2U && Rows <= 6U && Stride == 5280U);
-    using namespace AscendC::Reg;
-    auto active = CreateMask<float, MaskPattern::ALL>();
-    RegTensor<float> w0, w1, w2, w3, w4, w5;
-    AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w0, weights);
-    AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w1, weights + 1U);
-    if constexpr (Rows > 2U) AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w2, weights + 2U);
-    if constexpr (Rows > 3U) AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w3, weights + 3U);
-    if constexpr (Rows > 4U) AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w4, weights + 4U);
-    if constexpr (Rows > 5U) AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w5, weights + 5U);
-    for (uint32_t i = 0; i < NATIVE_H; i += AscendC::GetVecLen() / sizeof(float)) {
-        RegTensor<float> sum;
-        AddOutputRow<true>(sum, input + i, w0, active);
-        AddOutputRow<false>(sum, input + Stride + i, w1, active);
-        if constexpr (Rows > 2U) AddOutputRow<false>(sum, input + 2U * Stride + i, w2, active);
-        if constexpr (Rows > 3U) AddOutputRow<false>(sum, input + 3U * Stride + i, w3, active);
-        if constexpr (Rows > 4U) AddOutputRow<false>(sum, input + 4U * Stride + i, w4, active);
-        if constexpr (Rows > 5U) AddOutputRow<false>(sum, input + 5U * Stride + i, w5, active);
-        StoreAlign(output + i, sum, active);
-    }
-}
-
 // Negative Count retains the original sparse selection order. Only the selected VF runs.
 template <int Count, bool Remote>
 __simd_vf__ inline void FinishOutputVF(__ubuf__ bfloat16_t* rows, __ubuf__ float* weights,
                                       __ubuf__ float* remote, uint32_t start, uint32_t mask)
 {
     using namespace AscendC::Reg;
-    constexpr uint32_t h = 5120U;
+    constexpr uint32_t h = Direct96::Active::hidden;
     auto active = CreateMask<float, MaskPattern::ALL>();
     auto* input = rows + (start + 1U) * h;
     RegTensor<float> w0, w1, w2, w3, w4, w5;
@@ -257,7 +314,7 @@ __simd_vf__ inline void FinishOutputVF(__ubuf__ bfloat16_t* rows, __ubuf__ float
         RegTensor<bfloat16_t> raw;
         if constexpr (Count < 0) {
             bool first = true;
-            for (uint32_t k = 0; k < 6U; ++k) {
+            for (uint32_t k = 0; k < Direct96::Active::topK; ++k) {
                 if (!(mask & (1U << k))) continue;
                 AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w0, weights + k);
                 if (first) AddOutputRow<true>(sum, input + k * h + i, w0, active);
@@ -279,9 +336,11 @@ __simd_vf__ inline void FinishOutputVF(__ubuf__ bfloat16_t* rows, __ubuf__ float
                 Add(sum, sum, value, active);
             }
         }
-        AscendC::Reg::DataCopy<bfloat16_t, LoadDist::DIST_UNPACK_B16>(raw, rows + 7U * h + i);
+#if DEEPEP_EP32_NATIVE_S > 0
+        AscendC::Reg::DataCopy<bfloat16_t, LoadDist::DIST_UNPACK_B16>(raw, rows + (1U + Direct96::Active::topK) * h + i);
         AscendC::Reg::Cast<float, bfloat16_t, GATEWAY_COMBINE_CAST_TO_FP32>(value, raw, active);
         Add(sum, sum, value, active);
+#endif
         AscendC::Reg::Cast<bfloat16_t, float, FINAL_BF16>(raw, sum, active);
         AscendC::Reg::DataCopy<bfloat16_t, StoreDist::DIST_PACK_B32>(rows + i, raw, active);
     }
@@ -292,7 +351,7 @@ __aicore__ inline void FinishOutput(__ubuf__ bfloat16_t* rows, __ubuf__ float* w
                                     __ubuf__ float* remote, uint32_t mask)
 {
     using namespace AscendC;
-    mask &= 63U;
+    mask &= (1U << Direct96::Active::topK) - 1U;
     const uint32_t start = mask ? __builtin_ctz(mask) : 0U;
     const uint32_t bits = mask >> start;
     // A single run is a low-bit prefix after shifting away the empty slots.

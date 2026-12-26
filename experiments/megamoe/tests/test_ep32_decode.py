@@ -10,6 +10,106 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_ep32_bs512_arena(tmp_path):
+    """Check real control/payload offsets and the last token's Combine storage."""
+    compiler = shutil.which("g++")
+    if not compiler:
+        pytest.skip("requires g++")
+    headers = {
+        "kernel_tiling/kernel_tiling.h": "",
+        "op_common/op_host/util/math_util.h": r"""
+#pragma once
+namespace Ops::Base {
+template<class T> inline T CeilDiv(T a, T b) { return (a + b - 1) / b; }
+template<class T> inline T CeilAlign(T a, T b) { return CeilDiv(a, b) * b; }
+}
+""",
+    }
+    for name, content in headers.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    combine = (ROOT / "csrc/kernels/mega_moe_ep32/stage/mega_moe_hierarchical_combine.hpp").read_text()
+    state = combine[combine.index("struct HierarchicalCombineProgress"):combine.index("\n};") + 3]
+    source = r"""
+#include <algorithm>
+#include <cassert>
+#include <cstddef>
+#include "csrc_ep32/arena.hpp"
+using namespace MegaMoeImpl;
+"""
+    source += state
+    source += r"""
+int main() {
+    static_assert(HIERARCHICAL_MAX_TOKENS == 512);
+    static_assert(HIERARCHICAL_NATIVE_MAX_TOKENS == 256);
+    static_assert(HierarchicalCombineProgress::capacity == 512);
+    HierarchicalCombineProgress progress{};
+    for (unsigned token = 0; token < 512; ++token) {
+        progress.pendingTopkMasks[token] = 0xffffffffU;
+        progress.tokens[token] = token;
+    }
+    for (int64_t tokens : {256, 257, 448, 512}) {
+        for (int64_t experts : {11, 20, 128}) for (int64_t topk : {8, 32}) for (int64_t h : {4096, 8192}) {
+            MegaMoeArenaOffsets out{};
+            int64_t control, payload;
+            const auto bytes = LayoutArena(32, experts, tokens, topk, h, 16, 0, 0, 0, out, control, payload);
+            assert(bytes >= 16 * control + payload && bytes % (2 << 20) == 0);
+            LayoutArena(32, experts, tokens, topk, h, 16, 0, 0, bytes, out, control, payload);
+            const auto dump = EXCEPTION_DUMP_REGION_SIZE;
+            assert(dump + out.compact + (2 * tokens + 1) * 4 <= dump + out.gather);
+            assert(dump + out.gather + 32 * CalcRailTopkIdsSlotDataBytes(tokens, topk) <= dump + out.closure);
+            const auto plain = CalcQuantTokenScaleBytes(h, 1, topk, false);
+            const auto packet = Ops::Base::CeilDiv(plain, int64_t{480}) * 512;
+            const auto row = CalcGatewayCombinePacketRowBytes(h);
+            const int64_t offsets[] = {out.route, out.quant, out.combine, out.relay, out.packetSend,
+                                      out.gateway, out.partialSend, out.partialRecv};
+            const int64_t sizes[] = {Ops::Base::CeilAlign(tokens, int64_t{32}) * 4 * experts * 32,
+                                    tokens * plain, tokens * topk * h * 2, tokens * packet, tokens * packet,
+                                    tokens * topk * row, tokens * h * 4, tokens * h * 4};
+            for (unsigned i = 0; i < 8; ++i) {
+                const auto begin = dump + offsets[i], end = begin + sizes[i];
+                assert(begin >= bytes - payload && begin % 512 == 0 && end <= bytes);
+                if (i + 1 < 8) assert(end <= dump + offsets[i + 1]);
+            }
+            MegaMoeTilingData t{};
+            t.bs = tokens; t.epWorldSize = 32; t.dispatchRanksPerNode = 16;
+            t.topoType = TOPO_TYPE_MTE_ROCE; t.groupedMatmulMode = GROUPED_MATMUL_MODE_A8W4;
+            t.blockAivNum = 56;
+            assert(UseDecodeRailRouting(&t));
+            t.aicNum = 28;
+            t.h = h;
+            t.hiddenDim = 3072;
+            t.topK = topk;
+            t.moeExpertPerRank = experts;
+            auto owners = HierarchicalCombineOwnerCount(&t);
+            assert(owners == (tokens > 256 && h == 4096 && topk == 8 && experts == 20 ?
+                              HIERARCHICAL_COMBINE_QPS : 16U));
+            unsigned jobs = 0;
+            for (unsigned j = 0; j < 56; ++j) {
+                if (!IsHierarchicalCombineOwner(&t, j)) assert(UnpermuteJobIndex(&t, j) == jobs++);
+            }
+            assert(jobs == UnpermuteJobCount(&t));
+            if (tokens >= 448 && h == 4096 && topk == 8 && experts == 20) {
+                t.numMaxTokensPerRank = tokens;
+                t.maxOutputSize = tokens * topk * 32;
+                t.bf16Decode = true;
+                WorkspaceInfo w(nullptr, &t);
+                assert(w.flagRoutedFfnDonePtr && !w.sharedExpertResultPtr);
+                assert(w.flagRoutedFfnDonePtr + 5 * INT_CACHELINE * sizeof(int32_t) ==
+                       w.flagActivationToGmm2Ptr + w.flagResetElementCount * sizeof(int32_t));
+            }
+        }
+    }
+}
+"""
+    exe = tmp_path / "arena"
+    subprocess.run([compiler, "-std=c++17", "-DDEEPEP_MEGAMOE_ROCE", "-I.", "-Icsrc",
+                    f"-I{tmp_path}", "-x", "c++", "-", "-o", exe],
+                   cwd=ROOT, input=source, text=True, check=True)
+    subprocess.run([exe], check=True)
+
+
 @pytest.mark.parametrize("timer", [False, True])
 def test_ep32_decode(tmp_path, timer):
     compiler = shutil.which("g++")
@@ -23,6 +123,7 @@ def test_ep32_decode(tmp_path, timer):
 #include <array>
 #include <cassert>
 #include <cstring>
+#include <stdexcept>
 #include <utility>
 #include "csrc/jit/mega_moe_jit.hpp"
 #define __aicore__
@@ -30,7 +131,9 @@ def test_ep32_decode(tmp_path, timer):
 #include "kernels/mega_moe/catlass_gmm/a8w4_k_plan.hpp"
 
 """
-    source += runs[runs.index("__aicore__ inline uint32_t TakeSlotRun"):runs.index("constexpr AscendC::Reg::CastTrait")]
+    source += runs[runs.index("__aicore__ inline uint32_t TakeSlotRun"):runs.index("constexpr AscendC::Reg::CastTrait GATEWAY_COMBINE_CAST_TO_FP32")]
+    start = runs.index("__aicore__ inline uint32_t ConsecutiveSlots")
+    source += runs[start:runs.index("\n}", start) + 2]
     source += r"""
 namespace deepep::megamoe {
 struct MteLaunchArgs { const unsigned char* tiling; };
@@ -66,6 +169,13 @@ int main() {
     check_supply<32>();
     for (unsigned mask = 0; mask < 256; ++mask) for (unsigned limit : {2U, 6U, 32U}) {
         for (unsigned bits : {mask, mask << 24, mask * 0x01010101U}) {
+            unsigned offset = 0;
+            const auto span = ConsecutiveSlots(bits, offset);
+            if (bits) {
+                unsigned copy = bits, begin;
+                unsigned length = TakeSlotRun(copy, begin);
+                assert(offset == begin && span == (copy ? 0U : length));
+            } else assert(!span);
             while (bits) {
                 unsigned before = bits, start, k = 0;
                 while (!(before & (1U << k))) ++k;
@@ -79,6 +189,20 @@ int main() {
     static_assert(UseNativePlan(true, 0, false) && !UseNativePlan(true, 1, false));
     unsigned char data[368]{};
     auto has = [](const char* s) { return code.find(s) != std::string::npos; };
+    static_assert(!LargeDirect(448,11,8,4096,1536,1) && !LargeDirect(256,20,8,4096,1536,0));
+#ifndef DEEPEP_MEGAMOE_TIMER
+    for (unsigned b : {448U,512U}) {
+        assert(LargeDirect(b,20,8,4096,1536,0));
+        Ep32Geometry large{20,8,4096,1536,0,true,SelectDecode(true,true,true,true),false,b};
+        for (bool stats : {false,true}) {
+            auto name = launch_ep32_jit(28,248*1024,nullptr,{data},false,true,true,stats,large);
+            assert(name == "mega_moe_ep32_fp8_bs" + std::to_string(b) + "_n256_direct_i64" + (stats ? "_acc" : ""));
+            assert(has("direct96/entry.hpp") && !has("EP32_FLEX"));
+            assert(has("EP32_NATIVE_S 0U") && has("EP32_NATIVE_E 20U") && has("EP32_NATIVE_T 8U"));
+            assert(has(b == 448 ? "DIRECT_BATCH 448U" : "DIRECT_BATCH 512U"));
+        }
+    }
+#endif
     Ep32Geometry shapes[] = {{13,6,5120,2304,1}, {12,3,5120,2304,1}, {1,1,1024,256,0},
                              {8,4,4096,1664,2}, {128,32,8192,4096,8}, {4,3,1088,384,1},
                              {13,6,2304,2304,1}};
@@ -119,7 +243,7 @@ int main() {
     subprocess.run([exe], check=True)
 
 
-@pytest.mark.parametrize("k", [256, 384, 1664, 2304, 4096, 5120, 8192])
+@pytest.mark.parametrize("k", [256, 384, 1536, 1664, 2304, 4096, 5120, 8192])
 def test_n256_scale_roundtrip(k):
     import numpy as np
     from deep_ep_experimental.megamoe.weights import _encode_scales
@@ -152,3 +276,32 @@ def test_n256_scale_roundtrip(k):
             restored.append(values.reshape(2, 16, pairs, 16, 2).transpose(0, 1, 3, 2, 4))
             start += pairs * (512 if bits == 8 else 256)
         np.testing.assert_array_equal(np.concatenate(restored, axis=3).reshape(expected.shape), expected)
+
+
+def test_direct_lane_geometry(tmp_path):
+    compiler = shutil.which('g++')
+    if not compiler:
+        pytest.skip('requires g++')
+    code = r"""
+#include <cassert>
+#include "kernels/mega_moe_ep32/direct96/geometry.hpp"
+using namespace MegaMoeImpl::Direct96;
+template<class G> void check() {
+    for (unsigned id = 0; id < G::hostExperts*2; ++id)
+        assert(((id * G::rankMultiplier) >> G::rankShift) == id / G::experts);
+    for (unsigned i=0; i<G::items; ++i)
+        assert((((G::experts-1) << G::positionBits | i) & G::positionMask) == i);
+}
+int main(){
+    static_assert(Original::row==5632 && Original::rail==2560 && Original::partial==20992);
+    static_assert(Original::targets==64 && Original::needs==72);
+    using A=Geometry<448,20,8,4096,1536>;
+    using B=Geometry<512,20,8,4096,1536>;
+    static_assert(A::laneRows==28 && B::laneRows==32 && B::positionMask==4095);
+    static_assert(A::row==4608 && B::rail==16896 && B::slots==532);
+    check<Original>();check<A>();check<B>();
+}
+"""
+    exe = tmp_path/'direct_geometry'
+    subprocess.run([compiler,'-std=c++17','-Icsrc','-x','c++','-','-o',exe],cwd=ROOT,input=code,text=True,check=True)
+    subprocess.run([exe],check=True)

@@ -618,7 +618,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
                     "Plan shared experts require W4A8, with count in [0,8]");
     }
     if (backend == "ep32") {
-        TORCH_CHECK(world == 32 && ranks_per_node == 16 && max_tokens <= 256 && is_a8w4 && topk_weights_type == 0,
+        TORCH_CHECK(world == 32 && ranks_per_node == 16 && max_tokens <= 512 && is_a8w4 && topk_weights_type == 0,
                     "Invalid hierarchical EP32 plan");
         ep32_ = std::make_unique<megamoe_ep32::Plan>(example, intermediate, topk, experts, world, max_tokens,
             shared_experts, ranks_per_node, symmetric_address, symmetric_bytes, private_offset, domain,
@@ -709,7 +709,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     c10::optional<torch::Tensor> shared_weight2, c10::optional<torch::Tensor> shared_weight_scales1,
     c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out, int64_t generation,
     float activation_clamp, c10::optional<torch::Tensor> routed_table, c10::optional<torch::Tensor> shared_table,
-    bool shared_is_nz, c10::optional<torch::Tensor> cumulative)
+    bool shared_is_nz, c10::optional<torch::Tensor> cumulative, bool liquid)
 {
     CheckTensor(x, 2, "x");
     CheckTensor(topk_ids, 2, "topk_ids");
@@ -760,8 +760,11 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     TORCH_CHECK(weight1.scalar_type() == weight_type && weight2.scalar_type() == weight_type,
                 "Weights differ from prepared matrix mode");
     const int64_t stored = routed_table ? 1 : experts_;
-    TORCH_CHECK(weight1.sizes() == torch::IntArrayRef({stored, hidden, is_a8w4_ ? h / 2 : h}) &&
-                    weight2.sizes() == torch::IntArrayRef({stored, h, is_a8w4_ ? intermediate_ / 2 : intermediate_}),
+    const bool packTail = liquid && weight1.size(2) == h * 17 / 32;
+    TORCH_CHECK(!packTail || (shared_experts_ == 0 && experts_ == 20 && topk_ == 8 &&
+                 (bs == 448 || bs == 512)), "PackTail requires E640 S0 TopK8 and BS448/512");
+    TORCH_CHECK(weight1.sizes() == torch::IntArrayRef({stored, hidden, packTail ? h * 17 / 32 : is_a8w4_ ? h / 2 : h}) &&
+                    weight2.sizes() == torch::IntArrayRef({stored, h, packTail ? intermediate_ * 17 / 32 : is_a8w4_ ? intermediate_ / 2 : intermediate_}),
                 "Routed weight shape differs from plan");
     TORCH_CHECK(weight_scales1.scalar_type() == c10::ScalarType::Float8_e8m0fnu &&
                     weight_scales2.scalar_type() == c10::ScalarType::Float8_e8m0fnu &&
@@ -794,12 +797,17 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     const bool shared_fp8 =
         (urma && !shared_is_bf16) ||
         (ep32_ && has_shared && shared_weight1->scalar_type() == c10::ScalarType::Float8_e4m3fn);
+    TORCH_CHECK(!liquid || (ep32_ && !prequantized && !routed_table && !shared_table && !shared_fp8 &&
+                           bs > 256 && bs <= 512 && h == 4096 && intermediate_ == 1536 &&
+                           weight1.scalar_type() == torch::kUInt8 && weight2.scalar_type() == torch::kUInt8),
+                "Liquid W4A8 requires planar EP32 BF16 input, H4096/I1536 and 257..512 tokens");
     int64_t shared_i = intermediate_;
     if (has_shared) {
         CheckTensor(*shared_weight1, 3, "shared_weight1");
         CheckTensor(*shared_weight2, 3, "shared_weight2");
         TORCH_CHECK(shared_weight1->size(1) % 2 == 0, "Shared GMM1 must contain gate/up pairs");
         shared_i = shared_weight1->size(1) / 2;
+        TORCH_CHECK(!liquid || shared_i == intermediate_, "Liquid shared expert must use the same intermediate width");
         TORCH_CHECK(urma ? (shared_i >= 256 && shared_i <= 16384 && shared_i % 256 == 0) : shared_i == intermediate_,
                     "Shared intermediate is unsupported for the selected backend");
         const int64_t stored_shared = shared_table ? 1 : shared_experts_;
@@ -984,7 +992,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     if (ep32_) {
         ep32_->launch(mte, x, stream, routed_table, shared_table, shared_fp8,
                       topk_ids.scalar_type() == torch::kInt64, activation_clamp, generation,
-                      cumulative.has_value());
+                      cumulative.has_value(), liquid, packTail);
     } else {
         launch_kernel(backend_, platform_.block_dim, platform_.ub, stream.stream(), mte, urma_args);
         if (urma) last_generation_ = generation;

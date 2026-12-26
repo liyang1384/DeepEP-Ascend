@@ -35,7 +35,7 @@ public:
 
     void launch(megamoe::MteLaunchArgs& args, const torch::Tensor& x, const c10_npu::NPUStream& stream,
                 const c10::optional<torch::Tensor>& routed_table, const c10::optional<torch::Tensor>& shared_table,
-                bool shared_fp8, bool int64_ids, float activation_clamp, uint64_t sequence, bool cumulative);
+                bool shared_fp8, bool int64_ids, float activation_clamp, uint64_t sequence, bool cumulative, bool liquid, bool packTail);
 
     int64_t workspace_bytes() const
     {

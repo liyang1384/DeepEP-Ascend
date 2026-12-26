@@ -135,6 +135,8 @@ def inputs(config, rank, bs, routing="balanced", *, world):
         route_start = rank * bs * model["num_topk"]
         routes = np.arange(route_start, route_start + bs * model["num_topk"], dtype=np.int64)
         ids = ((routes % world) * local_experts + (routes // world) % local_experts).reshape(bs, model["num_topk"])
+    elif routing == "ref-balanced":
+        ids = random_balanced_indices(bs, world, model["num_experts"], model["num_topk"], rank, seed=0)
     elif routing == "random-balanced":
         ids = random_balanced_indices(bs, world, model["num_experts"], model["num_topk"], rank)
     elif routing == "skewed":
@@ -198,11 +200,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="smoke", help="Packaged name or JSON path")
     parser.add_argument("--bs-values", help="Only model config override, e.g. 96,4096")
+    parser.add_argument("--packtail", action="store_true", help="EP32 E640 S0 K128 bundled INT8 x INT4")
+    parser.add_argument("--liquid", action="store_true", help="EP32 calibrated INT8 x INT4")
     parser.add_argument("--mode", choices=("accuracy", "perf"), default="accuracy")
     parser.add_argument("--input", choices=("bf16", "fp8"), default="bf16")
     parser.add_argument(
         "--routing",
-        choices=("balanced", "random", "skewed", "random-balanced"),
+        choices=("balanced", "random", "skewed", "random-balanced", "ref-balanced"),
         default="balanced",
         help="Reproducible accuracy stress pattern; record the same pattern for performance comparisons",
     )
@@ -246,6 +250,8 @@ def run(args, config, group):
     from .validation import collective_check
 
     rank, world = group.rank(), group.size()
+    packtail = bool(getattr(args, "packtail", False))
+    liquid = packtail or bool(getattr(args, "liquid", False))
     collective_check(
         group,
         "benchmark configuration",
@@ -253,6 +259,8 @@ def run(args, config, group):
         (
             config,
             args.mode,
+            liquid,
+            packtail,
             args.input,
             args.routing,
             args.timer,
@@ -262,6 +270,19 @@ def run(args, config, group):
             bool(getattr(args, "dual_reference", False)),
         ),
     )
+    if packtail:
+        model = config["model"]
+        if (world != 32 or any(b not in (448,512) for b in config["bs_values"])
+                or (model["num_experts"], model["num_shared_experts"], model["num_topk"],
+                    model["hidden"], model["intermediate_hidden"]) != (640,0,8,4096,1536)
+                or args.routing != "ref-balanced"):
+            raise ValueError("--packtail requires EP32 E640 S0 BS448/512 and --routing ref-balanced")
+    if liquid:
+        config["liquid"] = True
+    if liquid and (backend != "ep32" or getattr(args, "dual_reference", False) or args.input != "bf16"
+                   or min(config["bs_values"]) <= 256 or config.get("shared_dtype", "fp4") != "fp4"
+                   or config.get("weight_mode", "tensor") != "tensor"):
+        raise ValueError("--liquid requires EP32, CPU reference, BF16 input, dense W4 fixtures and BS > 256")
     if urma and args.input != "fp8":
         raise ValueError("URMA currently supports --input fp8; BF16 input remains a MTE capability")
     timer_ranks = args.timer_ranks if args.timer_ranks is not None else list(range(min(world, 8)))
@@ -301,11 +322,15 @@ def run(args, config, group):
         host_coordination="tcpstore",
         backend=backend,
         device_communication=("shmem_mte_udma" if urma else "shmem_mte_roce" if world == 32 and int(os.environ["LOCAL_WORLD_SIZE"]) == 16 else "shmem_mte"),
-        api="fp8_fp4_mega_moe",
+        api="int8_int4_mega_moe" if liquid else "fp8_fp4_mega_moe",
         numerical_contract=("ascend_pre_quant_route_weight_v1" if config["model"].get("topk_weights_type", 0) else "ascend_post_gmm2_route_weight_v1"),
         created_utc=datetime.now(timezone.utc).isoformat(),
         build=json.loads(files("deep_ep").joinpath("_build_info.json").read_text()),
     )
+    if liquid:
+        from .liquid_quant import ACTIVATION_SCALES, _prepare_packed, int8_int4_mega_moe, pack_ep32_fixture
+        manifest.update(packtail=packtail, precision="int8xint4", group_k=64, activation_scales=ACTIVATION_SCALES,
+                        numerical_contract="liquid_k64_calibrated_post_gmm2_v1")
     if urma:
         manifest.update(
             implementation="consumer",
@@ -326,6 +351,7 @@ def run(args, config, group):
     buffer = SymmBuffer(
         group,
         num_max_tokens_per_rank=max(config["bs_values"]),
+        mma_type="int8xint4" if liquid else "fp8xfp4",
         ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]),
         **{k: v for k, v in model.items() if k not in ("shared_intermediate_hidden", "shared_output_rounding", "activation_clamp")},
     )
@@ -347,6 +373,11 @@ def run(args, config, group):
     )
 
     def prepare(raw, shared=False):
+        if packtail:
+            from .packtail import prepare as prepare_packtail
+            return prepare_packtail(pack_ep32_fixture(raw))
+        if liquid:
+            return _prepare_packed(pack_ep32_fixture(raw), shared)
         from .weights import prepare_weights_for_mega_moe
 
         pairs = tuple(device_pair(pair, shared and (urma or config.get("shared_dtype") == "fp8")) for pair in raw)
@@ -371,7 +402,8 @@ def run(args, config, group):
             config["seed"] + 100000,
         )
         shared = prepare(shared_raw, shared=True)
-        shared_kwargs = dict(shared_l1_weights=shared[0], shared_l2_weights=shared[1])
+        shared_kwargs = (dict(shared_weights=shared) if liquid else
+                         dict(shared_l1_weights=shared[0], shared_l2_weights=shared[1]))
     cascade = None
     cascade_owned = False
     if getattr(args, "dual_reference", False):
@@ -407,9 +439,10 @@ def run(args, config, group):
         result = torch.empty((bs, model["hidden"]), device="npu", dtype=torch.bfloat16)
 
         def call(timer=None, stats=None):
-            fp8_fp4_mega_moe(
+            forward = int8_int4_mega_moe if liquid else fp8_fp4_mega_moe
+            forward(
                 result,
-                *prepared,
+                *((prepared,) if liquid else prepared),
                 buffer,
                 cumulative_local_expert_recv_stats=stats,
                 x=activation,

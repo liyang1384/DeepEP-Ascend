@@ -6,6 +6,10 @@
 // read the same packed parameter block through MegaMoeArgs so both launches
 // share one ABI, exactly like the LL dispatch entry.
 #pragma once
+#ifdef DEEPEP_EP32_PACKTAIL
+#define DEEPEP_EP32_PACK_AIV0_TAIL 6U
+#define DEEPEP_EP32_PACK_GROUP 1
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -75,6 +79,11 @@ __aicore__ inline void MegaMoeBody(const MegaMoeArgs* args)
     // The wave keeps its own tiling copy: Init takes a mutable pointer while the
     // SuperKernel argument block is read-only.
     MegaMoeTilingData tiling = args->tiling;
+#ifdef DEEPEP_EP32_PACKTAIL
+    // One M256 group per issue. Both projections rotate across all 28 lanes;
+    // for seven balanced experts this assigns three up and four down tiles per lane.
+    tiling.mGroupsPerWave = 1U;
+#endif
 #ifdef DEEPEP_EP32_NATIVE
     static_assert(IsA8W4 && FuseGateUp && !EarlyWeights);
     // The host supplies the full layout. Specialize arithmetic without changing B or arena strides.
@@ -88,8 +97,8 @@ __aicore__ inline void MegaMoeBody(const MegaMoeArgs* args)
     tiling.aicNum = 28U;
     tiling.blockAivNum = 56U;
     tiling.sharedFp8 = tiling.bf16Decode = true;
-#ifdef DEEPEP_EP32_BS96
-    tiling.bs = 96U;
+#ifdef DEEPEP_EP32_DIRECT96
+    tiling.bs = MegaMoeImpl::Direct96::Active::tokens;
 #endif
 #endif
     if constexpr (IsA8W4) {

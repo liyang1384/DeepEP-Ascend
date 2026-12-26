@@ -67,9 +67,10 @@ static_assert(HIERARCHICAL_DISPATCH_QPS <= HIERARCHICAL_COMBINE_QPS);
 constexpr uint32_t HIERARCHICAL_DISPATCH_WORKERS = deepep::megamoe_config::DISPATCH_WORKERS;
 constexpr uint32_t HIERARCHICAL_RANKS_PER_HOST = 16U;
 constexpr uint32_t HIERARCHICAL_WORLD_SIZE = 32U;
-// Covers the DSV41 sweep (original BS 1..24, six tokens per sequence).
 // Per-token Combine state has one uint32 top-k mask, not one bit per token.
-constexpr uint32_t HIERARCHICAL_MAX_TOKENS = 256U;
+constexpr uint32_t HIERARCHICAL_MAX_TOKENS = 512U;
+// Native return records pack token IDs into eight bits; larger capacities use the ordinary EP32 plan.
+constexpr uint32_t HIERARCHICAL_NATIVE_MAX_TOKENS = 256U;
 constexpr uint32_t BF16_DECODE_MAX_TOKENS = 144U;
 constexpr uint32_t BF16_DECODE_AICS = 28U;
 constexpr uint32_t DISPATCH_PROBE_ROWS = 8U;  // One delivery bitmap byte per window.
@@ -83,7 +84,6 @@ constexpr uint32_t BF16_GMM1_READY_SLOT = CLOSURE_SLOT_COUNT;
 constexpr uint32_t PLAN_FLAG_SLOTS = BF16_GMM1_READY_SLOT + BF16_DECODE_AICS;
 // First unused line after the count prefix and 16 independent SQ tail ticket rings.
 constexpr uint32_t RETURN_PLAN_SLOT = PLAN_FLAG_SLOTS + 1U + HIERARCHICAL_RANKS_PER_HOST;
-constexpr uint64_t RETURN_ROW_BYTES = (5120U + 128U) * sizeof(float);
 // The QP backend uses the first 256B; startup consumers reuse this reservation
 // for a single strided snapshot of sixteen 32B flag heads (512B total).
 constexpr uint32_t HIERARCHICAL_ROCE_UB_BYTES = HIERARCHICAL_RANKS_PER_HOST * 32U;
@@ -116,8 +116,13 @@ constexpr uint32_t NATIVE_ROW = NATIVE_PACKETS * 512U;
 static_assert(NATIVE_ROW >= NATIVE_DATA + 64U);
 #endif
 // Bound the fallback relay by the four-H input scratch. Events 3..5 are reserved for it.
-constexpr uint32_t FORWARD_SLOTS = 512U + 3U * NATIVE_ROW <= 4U * NATIVE_H ? 3U : 2U;
-static_assert(512U + FORWARD_SLOTS * NATIVE_ROW <= 4U * NATIVE_H);
+#ifdef DEEPEP_EP32_DIRECT96
+constexpr uint32_t FORWARD_HEAD = Direct96::Active::laneRows > 16U ? 1024U : 512U;
+#else
+constexpr uint32_t FORWARD_HEAD = 512U;
+#endif
+constexpr uint32_t FORWARD_SLOTS = FORWARD_HEAD + 3U * NATIVE_ROW <= 4U * NATIVE_H ? 3U : 2U;
+static_assert(FORWARD_HEAD + FORWARD_SLOTS * NATIVE_ROW <= 4U * NATIVE_H);
 HOST_DEVICE uint64_t E0Offset(const MegaMoeTilingData* t, uint32_t source)
 {
     return static_cast<uint64_t>(source + 1U) * t->numMaxTokensPerRank * NATIVE_ROW;
@@ -147,8 +152,10 @@ HOST_DEVICE uint32_t HostExpertMultiplier(uint32_t experts)
 }
 HOST_DEVICE uint32_t PartialStride(uint32_t hidden)
 {
-#ifdef DEEPEP_EP32_DIRECT96
-    return RETURN_ROW_BYTES / sizeof(float);
+#ifdef DEEPEP_EP32_PACK_GROUP
+    return (hidden + 32U) / sizeof(float);
+#elif defined(DEEPEP_EP32_DIRECT96)
+    return (hidden + 8U + 127U) / 128U * 128U;
 #elif defined(DEEPEP_EP32_NATIVE)
     return hidden + 8U;  // one epoch word, keep every GM row 32-byte aligned
 #else
@@ -235,7 +242,9 @@ HOST_DEVICE uint32_t HierarchicalPayloadTokenBegin(uint32_t tokens, uint32_t lan
 
 HOST_DEVICE uint32_t HierarchicalCombineOwnerCount(const MegaMoeTilingData* t)
 {
-    const uint32_t lanes = t->bf16Decode ? HIERARCHICAL_COMBINE_QPS : 16U;
+    const bool prefill = UseHierarchicalRoce(t) && t->bs > 256U && t->aicNum == 28U &&
+                         t->h == 4096U && t->hiddenDim == 3072U && t->moeExpertPerRank == 20U && t->topK == 8U;
+    const uint32_t lanes = (t->bf16Decode || prefill) ? HIERARCHICAL_COMBINE_QPS : 16U;
     return t->aicNum != 0U && t->aicNum < lanes ? t->aicNum : lanes;
 }
 
@@ -252,6 +261,9 @@ HOST_DEVICE bool IsDsvSharedCombineShape(const MegaMoeTilingData* t)
 
 HOST_DEVICE bool UseAiv0CombineOwners(const MegaMoeTilingData* t)
 {
+#ifdef DEEPEP_EP32_PACK_GROUP
+    return false;
+#endif
     return UseHierarchicalRoce(t) && !t->bf16Decode &&
            !(t->bs == 96U && t->moeExpertPerRank == 13U && t->sharedFp8 && IsDsvSharedCombineShape(t));
 }
@@ -314,7 +326,8 @@ HOST_DEVICE bool UseEarlyClosure(const MegaMoeTilingData* t)
 HOST_DEVICE bool NativeSplitFirstWave(const MegaMoeTilingData* t)
 {
     return t->bf16Decode && (!t->sharedExpertNum || t->sharedFp8) && t->aicNum == 28U &&
-           t->dispatchRanksPerNode == HIERARCHICAL_RANKS_PER_HOST && t->bs && t->bs <= 256U && UseEarlyClosure(t);
+           t->dispatchRanksPerNode == HIERARCHICAL_RANKS_PER_HOST && t->bs && (t->bs <= 256U || ((t->bs == 448U || t->bs == 512U) && t->h == 4096U &&
+           t->hiddenDim == 3072U && t->topK == 8U && t->moeExpertPerRank == 20U)) && UseEarlyClosure(t);
 }
 
 HOST_DEVICE bool UseInputEarlyClosure(const MegaMoeTilingData* t, bool hasInputScales)
